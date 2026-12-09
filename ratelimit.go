@@ -11,8 +11,7 @@ type hitWindow struct {
 }
 
 // rateLimiter membatasi `limit` percobaan per key dalam jendela tetap `window`.
-// Jumlah key dibatasi `maxKeys` agar memori tidak tumbuh tanpa batas; bila penuh,
-// entri kedaluwarsa dibuang lebih dulu, lalu satu entri sembarang.
+// Jumlah key dibatasi `maxKeys` agar memori tidak tumbuh tanpa batas (lihat makeRoom).
 type rateLimiter struct {
 	mu      sync.Mutex
 	limit   int
@@ -38,8 +37,10 @@ func (l *rateLimiter) allow(key string) (bool, time.Duration) {
 		ok = false
 	}
 	if !ok {
-		if len(l.hits) >= l.maxKeys {
-			l.evict(now)
+		if len(l.hits) >= l.maxKeys && !l.makeRoom(now) {
+			// Penuh oleh key yang sudah di batas: tolak key baru (fail closed)
+			// daripada membuang hitungan yang sedang memblokir.
+			return false, l.window
 		}
 		w = &hitWindow{start: now}
 		l.hits[key] = w
@@ -57,16 +58,31 @@ func (l *rateLimiter) reset(key string) {
 	l.mu.Unlock()
 }
 
-func (l *rateLimiter) evict(now time.Time) {
+// makeRoom membuang entri kedaluwarsa; bila masih penuh, membuang satu entri
+// yang BELUM mencapai batas (hitungan terkecil, lalu yang tertua). Entri yang
+// sudah di batas tidak pernah dibuang. Mengembalikan false bila tidak ada ruang.
+func (l *rateLimiter) makeRoom(now time.Time) bool {
 	for k, w := range l.hits {
 		if !now.Before(w.start.Add(l.window)) {
 			delete(l.hits, k)
 		}
 	}
-	if len(l.hits) >= l.maxKeys {
-		for k := range l.hits {
-			delete(l.hits, k)
-			break
+	if len(l.hits) < l.maxKeys {
+		return true
+	}
+	victim := ""
+	var v *hitWindow
+	for k, w := range l.hits {
+		if w.count >= l.limit {
+			continue
+		}
+		if v == nil || w.count < v.count || (w.count == v.count && w.start.Before(v.start)) {
+			victim, v = k, w
 		}
 	}
+	if v == nil {
+		return false
+	}
+	delete(l.hits, victim)
+	return true
 }

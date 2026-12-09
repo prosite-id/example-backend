@@ -30,8 +30,10 @@ const (
 
 	maxSessionsPerEmail = 5
 	ipLoginLimit        = 30 // percobaan login per IP per menit
-	emailLoginLimit     = 5  // percobaan login per email per 15 menit
+	emailIPLoginLimit   = 5  // percobaan login per pasangan email+IP per 15 menit
+	emailLoginLimit     = 20 // percobaan login per email (semua IP) per 15 menit
 	maxLimiterKeys      = 10000
+	maxEmailLen         = 254
 )
 
 type manager struct {
@@ -52,27 +54,30 @@ type authService struct {
 	secureCookies bool
 	now           func() time.Time
 
-	dummyIter  int           // iterasi untuk hash tiruan email tak dikenal
-	hashSem    chan struct{} // membatasi verifikasi PBKDF2 yang berjalan bersamaan
-	ipLimit    *rateLimiter
-	emailLimit *rateLimiter
+	dummyIter    int           // iterasi untuk hash tiruan email tak dikenal
+	dummyKeyLen  int           // panjang kunci hash tiruan (sama dengan hash pengelola)
+	hashSem      chan struct{} // membatasi verifikasi PBKDF2 yang berjalan bersamaan
+	ipLimit      *rateLimiter
+	emailIPLimit *rateLimiter
+	emailLimit   *rateLimiter
+	trustedProxy []*net.IPNet // proxy yang boleh dipercaya untuk X-Forwarded-For
 }
 
-// newAuthService menolak hash yang tidak valid atau memakai jumlah iterasi
+// newAuthService menolak hash yang tidak valid atau memakai iterasi/panjang
 // berbeda-beda, sebab waktu respons email tak dikenal hanya bisa disamakan
-// dengan email terdaftar bila semua hash memakai iterasi yang sama.
+// dengan email terdaftar bila semua hash berbiaya sama.
 func newAuthService(managers []manager, ttl time.Duration, secureCookies bool) (*authService, error) {
 	m := make(map[string]string, len(managers))
-	dummyIter := defaultIter
+	dummyIter, dummyKeyLen := defaultIter, 32
 	for i, mg := range managers {
 		p, ok := parseHash(mg.PasswordHash)
 		if !ok {
 			return nil, fmt.Errorf("password_hash tidak valid untuk %q", mg.Email)
 		}
 		if i == 0 {
-			dummyIter = p.iter
-		} else if p.iter != dummyIter {
-			return nil, errors.New("semua password_hash harus memakai jumlah iterasi yang sama")
+			dummyIter, dummyKeyLen = p.iter, len(p.want)
+		} else if p.iter != dummyIter || len(p.want) != dummyKeyLen {
+			return nil, errors.New("semua password_hash harus memakai jumlah iterasi dan panjang hash yang sama")
 		}
 		m[normalizeEmail(mg.Email)] = mg.PasswordHash
 	}
@@ -83,17 +88,45 @@ func newAuthService(managers []manager, ttl time.Duration, secureCookies bool) (
 		secureCookies: secureCookies,
 		now:           time.Now,
 		dummyIter:     dummyIter,
+		dummyKeyLen:   dummyKeyLen,
 		hashSem:       make(chan struct{}, max(1, runtime.NumCPU())),
 	}
 	clock := func() time.Time { return a.now() }
+	const window = 15 * time.Minute
 	a.ipLimit = newRateLimiter(ipLoginLimit, time.Minute, maxLimiterKeys, clock)
-	a.emailLimit = newRateLimiter(emailLoginLimit, 15*time.Minute, maxLimiterKeys, clock)
+	a.emailIPLimit = newRateLimiter(emailIPLoginLimit, window, maxLimiterKeys, clock)
+	a.emailLimit = newRateLimiter(emailLoginLimit, window, maxLimiterKeys, clock)
 	return a, nil
+}
+
+// parseTrustedProxies membaca daftar CIDR/IP dipisah koma.
+func parseTrustedProxies(v string) ([]*net.IPNet, error) {
+	var nets []*net.IPNet
+	for _, s := range strings.Split(v, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "/") {
+			if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+				s += "/32"
+			} else if ip != nil {
+				s += "/128"
+			}
+		}
+		_, n, err := net.ParseCIDR(s)
+		if err != nil {
+			return nil, fmt.Errorf("TRUSTED_PROXIES tidak valid: %q", s)
+		}
+		nets = append(nets, n)
+	}
+	return nets, nil
 }
 
 // authFromEnv membangun authService dari environment:
 // MANAGERS_FILE (default data/managers.json), SESSION_TTL (durasi Go, default 24h),
-// SESSION_COOKIE_SECURE (default true; "false" untuk dev lokal tanpa HTTPS).
+// SESSION_COOKIE_SECURE (default true; "false" untuk dev lokal tanpa HTTPS),
+// TRUSTED_PROXIES (opsional; CIDR/IP reverse proxy dipisah koma).
 func authFromEnv() (*authService, error) {
 	path := os.Getenv("MANAGERS_FILE")
 	if path == "" {
@@ -117,7 +150,16 @@ func authFromEnv() (*authService, error) {
 			return nil, fmt.Errorf("SESSION_TTL tidak valid: %q", v)
 		}
 	}
-	return newAuthService(managers, ttl, os.Getenv("SESSION_COOKIE_SECURE") != "false")
+	proxies, err := parseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil {
+		return nil, err
+	}
+	a, err := newAuthService(managers, ttl, os.Getenv("SESSION_COOKIE_SECURE") != "false")
+	if err != nil {
+		return nil, err
+	}
+	a.trustedProxy = proxies
+	return a, nil
 }
 
 func normalizeEmail(e string) string { return strings.ToLower(strings.TrimSpace(e)) }
@@ -139,18 +181,50 @@ func tooManyRequests(w http.ResponseWriter, wait time.Duration) {
 	writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "terlalu banyak percobaan login"})
 }
 
-// clientIP memakai alamat koneksi langsung; header X-Forwarded-For sengaja
-// tidak dipercaya karena bisa dipalsukan klien.
-func clientIP(r *http.Request) string {
+func (a *authService) isTrustedProxy(ip net.IP) bool {
+	for _, n := range a.trustedProxy {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP memakai alamat koneksi langsung. X-Forwarded-For hanya dibaca bila
+// koneksi datang dari proxy tepercaya (TRUSTED_PROXIES), dan yang dipakai adalah
+// entri paling kanan yang bukan proxy tepercaya (entri kiri bisa dipalsukan klien).
+// IPv6 dinormalkan ke prefiks /64 agar satu blok tidak bisa melewati batas per IP.
+func (a *authService) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
 	}
-	return host
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
+	}
+	if a.isTrustedProxy(ip) {
+		hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		for i := len(hops) - 1; i >= 0; i-- {
+			hop := net.ParseIP(strings.TrimSpace(hops[i]))
+			if hop == nil {
+				break // entri tak valid: percayai sampai di sini saja
+			}
+			ip = hop
+			if !a.isTrustedProxy(hop) {
+				break
+			}
+		}
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String()
 }
 
 func (a *authService) login(w http.ResponseWriter, r *http.Request) {
-	if ok, wait := a.ipLimit.allow(clientIP(r)); !ok {
+	ip := a.clientIP(r)
+	if ok, wait := a.ipLimit.allow(ip); !ok {
 		tooManyRequests(w, wait)
 		return
 	}
@@ -165,16 +239,13 @@ func (a *authService) login(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBody)
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Email == "" || body.Password == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Email == "" || body.Password == "" || len(body.Email) > maxEmailLen {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "email dan password wajib diisi"})
 		return
 	}
 	email := normalizeEmail(body.Email)
-	// Berlaku untuk semua email (terdaftar atau tidak) agar 429 tidak membocorkan akun.
-	if ok, wait := a.emailLimit.allow(email); !ok {
-		tooManyRequests(w, wait)
-		return
-	}
+	// Slot verifikasi diambil lebih dulu: permintaan yang dijawab 503 tidak
+	// boleh mengisi limiter email.
 	select {
 	case a.hashSem <- struct{}{}:
 	default:
@@ -182,12 +253,24 @@ func (a *authService) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "server sibuk, coba lagi"})
 		return
 	}
-	ok := a.checkPassword(email, body.Password)
-	<-a.hashSem
-	if !ok {
+	defer func() { <-a.hashSem }()
+	// Berlaku untuk semua email (terdaftar atau tidak) agar 429 tidak membocorkan
+	// akun. Batas per email+IP lebih ketat; batas per email (semua IP) lebih
+	// longgar supaya penyerang dari satu IP tidak mudah mengunci akun pengelola.
+	pairKey := email + "\x00" + ip
+	if ok, wait := a.emailIPLimit.allow(pairKey); !ok {
+		tooManyRequests(w, wait)
+		return
+	}
+	if ok, wait := a.emailLimit.allow(email); !ok {
+		tooManyRequests(w, wait)
+		return
+	}
+	if !a.checkPassword(email, body.Password) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "email atau password salah"})
 		return
 	}
+	a.emailIPLimit.reset(pairKey)
 	a.emailLimit.reset(email)
 	token, err := a.createSession(email)
 	if err != nil {
@@ -234,7 +317,7 @@ func (a *authService) cookie(value string, maxAge int) *http.Cookie {
 func (a *authService) checkPassword(email, password string) bool {
 	stored, ok := a.managers[email]
 	if !ok {
-		_ = pbkdf2SHA256([]byte(password), make([]byte, 16), a.dummyIter, 32)
+		_ = pbkdf2SHA256([]byte(password), make([]byte, 16), a.dummyIter, a.dummyKeyLen)
 		return false
 	}
 	return verifyPassword(stored, password)

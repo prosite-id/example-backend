@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -211,9 +213,21 @@ func TestAuthFromEnv(t *testing.T) {
 	if a.ttl != 30*time.Minute || a.secureCookies || !a.checkPassword("m@example.com", "pw") {
 		t.Errorf("konfigurasi env tidak terbaca: %+v", a)
 	}
-	if a.dummyIter != testIter {
-		t.Errorf("dummyIter = %d, want %d", a.dummyIter, testIter)
+	if a.dummyIter != testIter || a.dummyKeyLen != 32 {
+		t.Errorf("dummyIter = %d, dummyKeyLen = %d", a.dummyIter, a.dummyKeyLen)
 	}
+	if len(a.trustedProxy) != 0 {
+		t.Error("tanpa TRUSTED_PROXIES tidak boleh ada proxy tepercaya")
+	}
+	t.Setenv("TRUSTED_PROXIES", "10.0.0.0/8, 192.0.2.1,2001:db8::1")
+	if a, err = authFromEnv(); err != nil || len(a.trustedProxy) != 3 {
+		t.Errorf("TRUSTED_PROXIES: err=%v", err)
+	}
+	t.Setenv("TRUSTED_PROXIES", "bukan-ip")
+	if _, err = authFromEnv(); err == nil {
+		t.Error("TRUSTED_PROXIES tidak valid harus galat")
+	}
+	t.Setenv("TRUSTED_PROXIES", "")
 
 	t.Setenv("MANAGERS_FILE", filepath.Join(dir, "tidak-ada.json"))
 	if a, err = authFromEnv(); err != nil || len(a.managers) != 0 {
@@ -245,7 +259,7 @@ func TestLoginRequiresJSONContentType(t *testing.T) {
 
 func TestLoginEmailRateLimit(t *testing.T) {
 	_, h := newTestServer(t)
-	for i := 0; i < emailLoginLimit; i++ {
+	for i := 0; i < emailIPLoginLimit; i++ {
 		if rec := login(h, "admin@example.com", "salah"); rec.Code != http.StatusUnauthorized {
 			t.Fatalf("percobaan %d: %d", i, rec.Code)
 		}
@@ -259,7 +273,7 @@ func TestLoginEmailRateLimit(t *testing.T) {
 		t.Error("cookie tidak boleh di-set saat dibatasi")
 	}
 	// Email tak terdaftar diperlakukan sama (tidak membocorkan akun).
-	for i := 0; i < emailLoginLimit; i++ {
+	for i := 0; i < emailIPLoginLimit; i++ {
 		login(h, "nobody@example.com", "x")
 	}
 	if rec := login(h, "nobody@example.com", "x"); rec.Code != http.StatusTooManyRequests {
@@ -272,14 +286,14 @@ func TestLoginEmailRateLimitWindowAndSuccessReset(t *testing.T) {
 	now := time.Now()
 	a.now = func() time.Time { return now }
 
-	for i := 0; i < emailLoginLimit-1; i++ {
+	for i := 0; i < emailIPLoginLimit-1; i++ {
 		login(h, "admin@example.com", "salah")
 	}
 	if rec := login(h, "admin@example.com", "rahasia"); rec.Code != http.StatusOK {
 		t.Fatalf("login sah: %d", rec.Code)
 	}
 	// Sukses mereset penghitung: kita bisa gagal lagi sebanyak batas.
-	for i := 0; i < emailLoginLimit; i++ {
+	for i := 0; i < emailIPLoginLimit; i++ {
 		if rec := login(h, "admin@example.com", "salah"); rec.Code != http.StatusUnauthorized {
 			t.Fatalf("setelah reset, percobaan %d: %d", i, rec.Code)
 		}
@@ -363,9 +377,127 @@ func TestNewAuthServiceValidatesHashes(t *testing.T) {
 	if _, err := newAuthService([]manager{{Email: "x@example.com", PasswordHash: h1}, {Email: "y@example.com", PasswordHash: h2}}, time.Hour, true); err == nil {
 		t.Error("iterasi berbeda harus galat")
 	}
-	a, err := newAuthService(nil, time.Hour, true)
-	if err != nil || a.dummyIter != defaultIter {
+	// Panjang hash berbeda (64 byte = 2 blok PBKDF2) juga ditolak.
+	h64 := fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", testIter,
+		base64.StdEncoding.EncodeToString(make([]byte, 16)),
+		base64.StdEncoding.EncodeToString(pbkdf2SHA256([]byte("a"), make([]byte, 16), testIter, 64)))
+	if _, err := newAuthService([]manager{{Email: "x@example.com", PasswordHash: h1}, {Email: "y@example.com", PasswordHash: h64}}, time.Hour, true); err == nil {
+		t.Error("panjang hash berbeda harus galat")
+	}
+	a, err := newAuthService([]manager{{Email: "y@example.com", PasswordHash: h64}}, time.Hour, true)
+	if err != nil || a.dummyKeyLen != 64 {
+		t.Errorf("panjang hash tunggal: err=%v", err)
+	}
+	a, err = newAuthService(nil, time.Hour, true)
+	if err != nil || a.dummyIter != defaultIter || a.dummyKeyLen != 32 {
 		t.Errorf("tanpa pengelola: err=%v", err)
+	}
+}
+
+func TestLoginEmailLimitAcrossIPs(t *testing.T) {
+	_, h := newTestServer(t)
+	post := func(remote string) int {
+		return doReq(h, "POST", "/auth/login", `{"email":"admin@example.com","password":"x"}`, "application/json", remote, nil).Code
+	}
+	// Penyerang dari banyak IP: tiap IP dibatasi 5, total per email dibatasi 20.
+	n := 0
+	for ip := 1; ip <= emailLoginLimit/emailIPLoginLimit; ip++ {
+		for i := 0; i < emailIPLoginLimit; i++ {
+			if c := post(fmt.Sprintf("198.51.100.%d:1", ip)); c != http.StatusUnauthorized {
+				t.Fatalf("percobaan %d: %d", n, c)
+			}
+			n++
+		}
+	}
+	if c := post("198.51.100.200:1"); c != http.StatusTooManyRequests {
+		t.Errorf("IP baru setelah batas per email: %d", c)
+	}
+}
+
+func TestLoginPairLimitDoesNotLockOtherIPs(t *testing.T) {
+	_, h := newTestServer(t)
+	post := func(remote, pw string) int {
+		return doReq(h, "POST", "/auth/login", `{"email":"admin@example.com","password":"`+pw+`"}`, "application/json", remote, nil).Code
+	}
+	for i := 0; i < emailIPLoginLimit; i++ {
+		post("203.0.113.5:1", "salah")
+	}
+	if c := post("203.0.113.5:1", "rahasia"); c != http.StatusTooManyRequests {
+		t.Fatalf("IP penyerang: %d", c)
+	}
+	// Pengelola sah dari IP lain tetap bisa masuk.
+	if c := post("192.0.2.77:1", "rahasia"); c != http.StatusOK {
+		t.Errorf("IP lain: %d", c)
+	}
+}
+
+func TestLoginRejectsOverlongEmail(t *testing.T) {
+	_, h := newTestServer(t)
+	rec := login(h, strings.Repeat("a", maxEmailLen)+"@example.com", "x")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("got %d", rec.Code)
+	}
+}
+
+func TestSaturatedConcurrencyDoesNotFillEmailLimiters(t *testing.T) {
+	a, h := newTestServer(t)
+	a.hashSem = make(chan struct{}, 1)
+	a.hashSem <- struct{}{}
+	for i := 0; i < 5; i++ {
+		if rec := login(h, fmt.Sprintf("spam%d@example.com", i), "x"); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("got %d", rec.Code)
+		}
+	}
+	if len(a.emailLimit.hits) != 0 || len(a.emailIPLimit.hits) != 0 {
+		t.Errorf("limiter email terisi oleh permintaan 503: %d/%d", len(a.emailLimit.hits), len(a.emailIPLimit.hits))
+	}
+}
+
+func TestClientIP(t *testing.T) {
+	a, _ := newTestServer(t)
+	nets, err := parseTrustedProxies("10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.trustedProxy = nets
+	ip := func(remote string, xff ...string) string {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = remote
+		for _, v := range xff {
+			req.Header.Add("X-Forwarded-For", v)
+		}
+		return a.clientIP(req)
+	}
+	cases := []struct{ name, got, want string }{
+		{"langsung", ip("198.51.100.1:1"), "198.51.100.1"},
+		{"XFF dari klien biasa diabaikan", ip("198.51.100.1:1", "1.2.3.4"), "198.51.100.1"},
+		{"proxy tepercaya", ip("10.0.0.5:1", "203.0.113.9"), "203.0.113.9"},
+		{"entri kiri dipalsukan", ip("10.0.0.5:1", "1.2.3.4, 203.0.113.9, 10.0.0.7"), "203.0.113.9"},
+		{"proxy tanpa XFF", ip("10.0.0.5:1"), "10.0.0.5"},
+		{"XFF tak valid", ip("10.0.0.5:1", "sampah"), "10.0.0.5"},
+		{"IPv6 /64", ip("[2001:db8:1:2:aaaa:bbbb:cccc:dddd]:1"), "2001:db8:1:2::"},
+		{"IPv6 via proxy", ip("10.0.0.5:1", "2001:db8:1:2::9"), "2001:db8:1:2::"},
+	}
+	for _, c := range cases {
+		if c.got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, c.got, c.want)
+		}
+	}
+}
+
+func TestLoginIPv6SameBlockSharesLimit(t *testing.T) {
+	a, h := newTestServer(t)
+	a.ipLimit = newRateLimiter(2, time.Minute, 100, a.now)
+	post := func(remote string) int {
+		return doReq(h, "POST", "/auth/login", `{"email":"admin@example.com","password":"x"}`, "application/json", remote, nil).Code
+	}
+	post("[2001:db8:1:2::1]:1")
+	post("[2001:db8:1:2:ffff::5]:1")
+	if c := post("[2001:db8:1:2::9]:1"); c != http.StatusTooManyRequests {
+		t.Errorf("blok /64 sama: %d", c)
+	}
+	if c := post("[2001:db8:1:3::9]:1"); c != http.StatusUnauthorized {
+		t.Errorf("blok /64 lain: %d", c)
 	}
 }
 
@@ -394,5 +526,42 @@ func TestRateLimiter(t *testing.T) {
 	now = now.Add(2 * time.Minute)
 	if ok, _ := l.allow("k"); !ok {
 		t.Error("setelah jendela berakhir harus lolos")
+	}
+}
+
+func TestRateLimiterNeverEvictsBlockedKeys(t *testing.T) {
+	now := time.Now()
+	l := newRateLimiter(2, time.Hour, 3, func() time.Time { return now })
+	l.allow("target")
+	l.allow("target") // mencapai batas
+	if ok, _ := l.allow("target"); ok {
+		t.Fatal("target harus terblokir")
+	}
+	// Banjir key baru tidak boleh menyingkirkan target.
+	for i := 0; i < 50; i++ {
+		l.allow(fmt.Sprintf("spam%d", i))
+		if ok, _ := l.allow("target"); ok {
+			t.Fatalf("target ter-reset setelah %d key sampah", i+1)
+		}
+	}
+	if len(l.hits) > 3 {
+		t.Errorf("key = %d, melebihi batas", len(l.hits))
+	}
+}
+
+func TestRateLimiterRejectsNewKeysWhenAllBlocked(t *testing.T) {
+	now := time.Now()
+	l := newRateLimiter(1, time.Hour, 2, func() time.Time { return now })
+	l.allow("a")
+	l.allow("b") // keduanya sudah di batas
+	if ok, _ := l.allow("c"); ok {
+		t.Error("key baru harus ditolak saat semua entri terblokir")
+	}
+	if _, ok := l.hits["a"]; !ok {
+		t.Error("entri terblokir tidak boleh dibuang")
+	}
+	now = now.Add(2 * time.Hour)
+	if ok, _ := l.allow("c"); !ok {
+		t.Error("setelah jendela berakhir key baru harus diterima")
 	}
 }
