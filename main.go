@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 )
 
 func newMux() *http.ServeMux {
@@ -13,6 +14,7 @@ func newMux() *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 	})
+	(&postStore{now: time.Now}).register(mux)
 	return mux
 }
 
