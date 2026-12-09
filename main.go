@@ -30,22 +30,28 @@ const (
 	afterLoginPath = "/admin"
 )
 
-type failure struct {
+const (
+	maxUserAttempts = 20
+	maxLimiterKeys  = 10000
+)
+
+// attempt mencatat percobaan login dalam satu jendela waktu lockDuration.
+type attempt struct {
 	count int
-	until time.Time
+	start time.Time
 }
 
 type server struct {
 	mu       sync.Mutex
 	sessions map[string]time.Time
-	failures map[string]*failure
+	attempts map[string]*attempt
 	now      func() time.Time
 }
 
 func newMux() *http.ServeMux {
 	s := &server{
 		sessions: map[string]time.Time{},
-		failures: map[string]*failure{},
+		attempts: map[string]*attempt{},
 		now:      time.Now,
 	}
 	mux := http.NewServeMux()
@@ -116,6 +122,9 @@ func (s *server) showLogin(w http.ResponseWriter, r *http.Request) {
 	renderLogin(w, http.StatusOK, "")
 }
 
+// clientIP memakai RemoteAddr: asumsi server diakses langsung. Di belakang reverse proxy
+// semua klien berbagi satu IP, jadi perlu penanganan header proxy tepercaya; batas per
+// nama pengguna (maxUserAttempts) tetap berlaku untuk tebakan dari banyak IP.
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -124,39 +133,55 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// locked melaporkan apakah IP sedang dikunci karena terlalu banyak kegagalan.
-func (s *server) locked(ip string) bool {
+// reserve mencatat satu percobaan untuk tiap kunci secara atomik (di bawah satu mutex)
+// dan menolak bila salah satu kunci sudah melewati batasnya dalam jendela lockDuration.
+// Percobaan dihitung sebelum kredensial diperiksa, jadi permintaan paralel tidak bisa lolos.
+func (s *server) reserve(ipKey, userKey string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f := s.failures[ip]
-	if f == nil {
-		return false
+	now := s.now()
+	if len(s.attempts) >= maxLimiterKeys {
+		for k, a := range s.attempts {
+			if now.Sub(a.start) >= lockDuration {
+				delete(s.attempts, k)
+			}
+		}
 	}
-	if !f.until.IsZero() && !s.now().Before(f.until) {
-		delete(s.failures, ip)
-		return false
+	keys := []struct {
+		key   string
+		limit int
+	}{{ipKey, maxFailures}, {userKey, maxUserAttempts}}
+	cur := make([]*attempt, len(keys))
+	for i, k := range keys {
+		a := s.attempts[k.key]
+		if a != nil && now.Sub(a.start) >= lockDuration {
+			delete(s.attempts, k.key)
+			a = nil
+		}
+		if a == nil {
+			if len(s.attempts) >= maxLimiterKeys {
+				return false // tabel penuh: tolak (fail closed)
+			}
+			a = &attempt{start: now}
+		}
+		if a.count >= k.limit {
+			return false
+		}
+		cur[i] = a
 	}
-	return !f.until.IsZero()
+	for i, k := range keys {
+		cur[i].count++
+		s.attempts[k.key] = cur[i]
+	}
+	return true
 }
 
-func (s *server) recordFailure(ip string) {
+// release menghapus hitungan setelah login berhasil.
+func (s *server) release(ipKey, userKey string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f := s.failures[ip]
-	if f == nil {
-		f = &failure{}
-		s.failures[ip] = f
-	}
-	f.count++
-	if f.count >= maxFailures {
-		f.until = s.now().Add(lockDuration)
-	}
-}
-
-func (s *server) clearFailures(ip string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.failures, ip)
+	delete(s.attempts, ipKey)
+	delete(s.attempts, userKey)
 }
 
 func hashEqual(a, b string) bool {
@@ -167,13 +192,6 @@ func hashEqual(a, b string) bool {
 
 // handleLogin memeriksa kredensial pengelola dari env ADMIN_USERNAME dan ADMIN_PASSWORD.
 func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
-	if s.locked(ip) {
-		w.Header().Set("Retry-After", "900")
-		renderLogin(w, http.StatusTooManyRequests, "Terlalu banyak percobaan. Coba lagi nanti.")
-		return
-	}
-
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		var tooBig *http.MaxBytesError
@@ -197,17 +215,23 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ipKey, userKey := "ip:"+clientIP(r), "user:"+user
+	if !s.reserve(ipKey, userKey) {
+		w.Header().Set("Retry-After", "900")
+		renderLogin(w, http.StatusTooManyRequests, "Terlalu banyak percobaan. Coba lagi nanti.")
+		return
+	}
+
 	wantUser := os.Getenv("ADMIN_USERNAME")
 	wantPass := os.Getenv("ADMIN_PASSWORD")
 	userOK := hashEqual(user, wantUser)
 	passOK := hashEqual(pass, wantPass)
 	if wantUser == "" || wantPass == "" || !userOK || !passOK {
-		s.recordFailure(ip)
 		renderLogin(w, http.StatusUnauthorized, "Nama pengguna atau kata sandi salah.")
 		return
 	}
 
-	s.clearFailures(ip)
+	s.release(ipKey, userKey)
 	token := randomToken()
 	s.mu.Lock()
 	s.sessions[token] = s.now().Add(sessionTTL)

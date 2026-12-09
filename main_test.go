@@ -5,8 +5,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestHealth(t *testing.T) {
@@ -155,6 +159,47 @@ func TestLoginBodyLimits(t *testing.T) {
 	long := strings.Repeat("a", maxFieldLen+1)
 	if rec := postLogin(t, newMux(), long, "x", nil); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", rec.Code)
+	}
+}
+
+func TestReserveAtomicUnderConcurrency(t *testing.T) {
+	s := &server{attempts: map[string]*attempt{}, now: time.Now}
+	var granted atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if s.reserve("ip:x", "user:u"+strconv.Itoa(i)) {
+				granted.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if granted.Load() != maxFailures {
+		t.Fatalf("expected %d reservations, got %d", maxFailures, granted.Load())
+	}
+}
+
+func TestReserveWindowExpiresAndBounded(t *testing.T) {
+	now := time.Now()
+	s := &server{attempts: map[string]*attempt{}, now: func() time.Time { return now }}
+	for i := 0; i < maxFailures; i++ {
+		s.reserve("ip:x", "user:a")
+	}
+	if s.reserve("ip:x", "user:a") {
+		t.Fatalf("expected lock")
+	}
+	now = now.Add(lockDuration)
+	if !s.reserve("ip:x", "user:a") {
+		t.Fatalf("expected window to expire")
+	}
+	now = now.Add(lockDuration)
+	for i := 0; i < maxLimiterKeys*2; i++ {
+		s.reserve("ip:"+strconv.Itoa(i), "user:b")
+	}
+	if len(s.attempts) > maxLimiterKeys {
+		t.Fatalf("limiter map unbounded: %d", len(s.attempts))
 	}
 }
 
