@@ -13,6 +13,8 @@ func newMux() *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("GET /posts", listPosts)
+	mux.HandleFunc("GET /posts/{slug}", getPost)
 	return mux
 }
 
