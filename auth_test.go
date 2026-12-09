@@ -54,20 +54,37 @@ func newTestServer(t *testing.T) (*authService, http.Handler) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := newAuthService([]manager{{Email: "Admin@Example.com", PasswordHash: h}}, time.Hour, true)
+	a, err := newAuthService([]manager{{Email: "Admin@Example.com", PasswordHash: h}}, time.Hour, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mux := newMux()
 	registerAuth(mux, a)
 	return a, mux
 }
 
-func do(h http.Handler, method, path, body string, c *http.Cookie) *httptest.ResponseRecorder {
+func doReq(h http.Handler, method, path, body, contentType, remote string, c *http.Cookie) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if remote != "" {
+		req.RemoteAddr = remote
+	}
 	if c != nil {
 		req.AddCookie(c)
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+func do(h http.Handler, method, path, body string, c *http.Cookie) *httptest.ResponseRecorder {
+	return doReq(h, method, path, body, "application/json", "", c)
+}
+
+func login(h http.Handler, email, password string) *httptest.ResponseRecorder {
+	return do(h, "POST", "/auth/login", `{"email":"`+email+`","password":"`+password+`"}`, nil)
 }
 
 func sessionFrom(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
@@ -194,6 +211,9 @@ func TestAuthFromEnv(t *testing.T) {
 	if a.ttl != 30*time.Minute || a.secureCookies || !a.checkPassword("m@example.com", "pw") {
 		t.Errorf("konfigurasi env tidak terbaca: %+v", a)
 	}
+	if a.dummyIter != testIter {
+		t.Errorf("dummyIter = %d, want %d", a.dummyIter, testIter)
+	}
 
 	t.Setenv("MANAGERS_FILE", filepath.Join(dir, "tidak-ada.json"))
 	if a, err = authFromEnv(); err != nil || len(a.managers) != 0 {
@@ -203,5 +223,176 @@ func TestAuthFromEnv(t *testing.T) {
 	t.Setenv("SESSION_TTL", "abc")
 	if _, err = authFromEnv(); err == nil {
 		t.Error("SESSION_TTL tidak valid harus galat")
+	}
+}
+
+func TestLoginRequiresJSONContentType(t *testing.T) {
+	_, h := newTestServer(t)
+	body := `{"email":"admin@example.com","password":"rahasia"}`
+	for _, ct := range []string{"", "text/plain", "text/plain;charset=UTF-8", "application/x-www-form-urlencoded", "multipart/form-data"} {
+		rec := doReq(h, "POST", "/auth/login", body, ct, "", nil)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Errorf("Content-Type %q: got %d, want 415", ct, rec.Code)
+		}
+		if len(rec.Result().Cookies()) != 0 {
+			t.Errorf("Content-Type %q: cookie tidak boleh di-set", ct)
+		}
+	}
+	if rec := doReq(h, "POST", "/auth/login", body, "application/json; charset=utf-8", "", nil); rec.Code != http.StatusOK {
+		t.Errorf("application/json; charset: got %d", rec.Code)
+	}
+}
+
+func TestLoginEmailRateLimit(t *testing.T) {
+	_, h := newTestServer(t)
+	for i := 0; i < emailLoginLimit; i++ {
+		if rec := login(h, "admin@example.com", "salah"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("percobaan %d: %d", i, rec.Code)
+		}
+	}
+	// Setelah batas, password benar pun ditolak dan tidak ada cookie.
+	rec := login(h, "admin@example.com", "rahasia")
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("got %d, Retry-After=%q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Error("cookie tidak boleh di-set saat dibatasi")
+	}
+	// Email tak terdaftar diperlakukan sama (tidak membocorkan akun).
+	for i := 0; i < emailLoginLimit; i++ {
+		login(h, "nobody@example.com", "x")
+	}
+	if rec := login(h, "nobody@example.com", "x"); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("email tak dikenal: %d", rec.Code)
+	}
+}
+
+func TestLoginEmailRateLimitWindowAndSuccessReset(t *testing.T) {
+	a, h := newTestServer(t)
+	now := time.Now()
+	a.now = func() time.Time { return now }
+
+	for i := 0; i < emailLoginLimit-1; i++ {
+		login(h, "admin@example.com", "salah")
+	}
+	if rec := login(h, "admin@example.com", "rahasia"); rec.Code != http.StatusOK {
+		t.Fatalf("login sah: %d", rec.Code)
+	}
+	// Sukses mereset penghitung: kita bisa gagal lagi sebanyak batas.
+	for i := 0; i < emailLoginLimit; i++ {
+		if rec := login(h, "admin@example.com", "salah"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("setelah reset, percobaan %d: %d", i, rec.Code)
+		}
+	}
+	if rec := login(h, "admin@example.com", "salah"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("harus dibatasi: %d", rec.Code)
+	}
+	now = now.Add(16 * time.Minute)
+	if rec := login(h, "admin@example.com", "rahasia"); rec.Code != http.StatusOK {
+		t.Fatalf("setelah jendela berakhir: %d", rec.Code)
+	}
+}
+
+func TestLoginIPRateLimit(t *testing.T) {
+	a, h := newTestServer(t)
+	a.ipLimit = newRateLimiter(3, time.Minute, 100, a.now)
+	post := func(email, remote string) int {
+		return doReq(h, "POST", "/auth/login", `{"email":"`+email+`","password":"x"}`, "application/json", remote, nil).Code
+	}
+	// Email berbeda-beda tidak menghindari batas per IP.
+	for i := 0; i < 3; i++ {
+		if c := post(strings.Repeat("a", i+1)+"@example.com", "198.51.100.7:4000"); c != http.StatusUnauthorized {
+			t.Fatalf("percobaan %d: %d", i, c)
+		}
+	}
+	if c := post("zzz@example.com", "198.51.100.7:4001"); c != http.StatusTooManyRequests {
+		t.Errorf("IP sama, port beda: %d", c)
+	}
+	if c := post("zzz@example.com", "198.51.100.8:4000"); c != http.StatusUnauthorized {
+		t.Errorf("IP lain tidak boleh terkena: %d", c)
+	}
+}
+
+func TestLoginConcurrencyLimit(t *testing.T) {
+	a, h := newTestServer(t)
+	a.hashSem = make(chan struct{}, 1)
+	a.hashSem <- struct{}{} // slot verifikasi terpakai
+	rec := login(h, "admin@example.com", "rahasia")
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("got %d, Retry-After=%q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	<-a.hashSem
+	if rec = login(h, "admin@example.com", "rahasia"); rec.Code != http.StatusOK {
+		t.Fatalf("setelah slot bebas: %d", rec.Code)
+	}
+	if len(a.hashSem) != 0 {
+		t.Error("slot harus dilepas setelah verifikasi")
+	}
+}
+
+func TestSessionsPerEmailCapped(t *testing.T) {
+	a, h := newTestServer(t)
+	now := time.Now()
+	a.now = func() time.Time { return now }
+
+	var cookies []*http.Cookie
+	for i := 0; i < maxSessionsPerEmail+2; i++ {
+		now = now.Add(time.Second)
+		cookies = append(cookies, sessionFrom(t, login(h, "admin@example.com", "rahasia")))
+	}
+	if len(a.sessions) != maxSessionsPerEmail {
+		t.Fatalf("jumlah sesi = %d, want %d", len(a.sessions), maxSessionsPerEmail)
+	}
+	for i, c := range cookies {
+		want := http.StatusOK
+		if i < 2 { // dua sesi tertua dibuang
+			want = http.StatusUnauthorized
+		}
+		if rec := do(h, "GET", "/auth/me", "", c); rec.Code != want {
+			t.Errorf("sesi %d: got %d, want %d", i, rec.Code, want)
+		}
+	}
+}
+
+func TestNewAuthServiceValidatesHashes(t *testing.T) {
+	h1, _ := hashPassword("a", testIter)
+	h2, _ := hashPassword("a", testIter+1)
+	if _, err := newAuthService([]manager{{Email: "x@example.com", PasswordHash: "bukan-hash"}}, time.Hour, true); err == nil {
+		t.Error("hash tidak valid harus galat")
+	}
+	if _, err := newAuthService([]manager{{Email: "x@example.com", PasswordHash: h1}, {Email: "y@example.com", PasswordHash: h2}}, time.Hour, true); err == nil {
+		t.Error("iterasi berbeda harus galat")
+	}
+	a, err := newAuthService(nil, time.Hour, true)
+	if err != nil || a.dummyIter != defaultIter {
+		t.Errorf("tanpa pengelola: err=%v", err)
+	}
+}
+
+func TestRateLimiter(t *testing.T) {
+	now := time.Now()
+	l := newRateLimiter(2, time.Minute, 3, func() time.Time { return now })
+	for i := 0; i < 2; i++ {
+		if ok, _ := l.allow("k"); !ok {
+			t.Fatalf("percobaan %d ditolak", i)
+		}
+	}
+	if ok, wait := l.allow("k"); ok || wait <= 0 || wait > time.Minute {
+		t.Errorf("ok=%v wait=%v", ok, wait)
+	}
+	l.reset("k")
+	if ok, _ := l.allow("k"); !ok {
+		t.Error("setelah reset harus lolos")
+	}
+	// Jumlah key dibatasi.
+	for i := 0; i < 10; i++ {
+		l.allow(string(rune('a' + i)))
+		if len(l.hits) > 3 {
+			t.Fatalf("key = %d, melebihi batas", len(l.hits))
+		}
+	}
+	now = now.Add(2 * time.Minute)
+	if ok, _ := l.allow("k"); !ok {
+		t.Error("setelah jendela berakhir harus lolos")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
 func newMux() *http.ServeMux {
@@ -19,14 +20,43 @@ func newMux() *http.ServeMux {
 	return mux
 }
 
+const maxPasswordInput = 1 << 10
+
+// readPassword membaca password dari r; masukan lebih dari maxPasswordInput
+// byte ditolak (bukan dipotong diam-diam) agar hash sesuai yang dimaksud operator.
+func readPassword(r io.Reader) (string, error) {
+	pw, err := io.ReadAll(io.LimitReader(r, maxPasswordInput+1))
+	if err != nil {
+		return "", err
+	}
+	if len(pw) > maxPasswordInput {
+		return "", fmt.Errorf("password melebihi %d byte", maxPasswordInput)
+	}
+	return strings.TrimRight(string(pw), "\r\n"), nil
+}
+
+func newServer(port string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              ":" + port,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "hash-password" {
 		// Membaca password dari stdin: go run . hash-password < pw.txt
-		pw, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<10))
+		pw, err := readPassword(os.Stdin)
 		if err != nil {
 			log.Fatal(err)
 		}
-		h, err := hashPassword(strings.TrimRight(string(pw), "\r\n"), defaultIter)
+		if pw == "" {
+			log.Fatal("password kosong")
+		}
+		h, err := hashPassword(pw, defaultIter)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -44,5 +74,5 @@ func main() {
 	mux := newMux()
 	registerAuth(mux, auth)
 	log.Printf("listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, mux))
+	log.Fatal(newServer(port, mux).ListenAndServe())
 }

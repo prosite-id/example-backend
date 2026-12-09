@@ -11,8 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"mime"
+	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +27,11 @@ const (
 	defaultIter      = 600000
 	defaultSessionTT = 24 * time.Hour
 	maxLoginBody     = 4 << 10
+
+	maxSessionsPerEmail = 5
+	ipLoginLimit        = 30 // percobaan login per IP per menit
+	emailLoginLimit     = 5  // percobaan login per email per 15 menit
+	maxLimiterKeys      = 10000
 )
 
 type manager struct {
@@ -43,20 +51,44 @@ type authService struct {
 	ttl           time.Duration
 	secureCookies bool
 	now           func() time.Time
+
+	dummyIter  int           // iterasi untuk hash tiruan email tak dikenal
+	hashSem    chan struct{} // membatasi verifikasi PBKDF2 yang berjalan bersamaan
+	ipLimit    *rateLimiter
+	emailLimit *rateLimiter
 }
 
-func newAuthService(managers []manager, ttl time.Duration, secureCookies bool) *authService {
+// newAuthService menolak hash yang tidak valid atau memakai jumlah iterasi
+// berbeda-beda, sebab waktu respons email tak dikenal hanya bisa disamakan
+// dengan email terdaftar bila semua hash memakai iterasi yang sama.
+func newAuthService(managers []manager, ttl time.Duration, secureCookies bool) (*authService, error) {
 	m := make(map[string]string, len(managers))
-	for _, mg := range managers {
+	dummyIter := defaultIter
+	for i, mg := range managers {
+		p, ok := parseHash(mg.PasswordHash)
+		if !ok {
+			return nil, fmt.Errorf("password_hash tidak valid untuk %q", mg.Email)
+		}
+		if i == 0 {
+			dummyIter = p.iter
+		} else if p.iter != dummyIter {
+			return nil, errors.New("semua password_hash harus memakai jumlah iterasi yang sama")
+		}
 		m[normalizeEmail(mg.Email)] = mg.PasswordHash
 	}
-	return &authService{
+	a := &authService{
 		managers:      m,
 		sessions:      map[string]session{},
 		ttl:           ttl,
 		secureCookies: secureCookies,
 		now:           time.Now,
+		dummyIter:     dummyIter,
+		hashSem:       make(chan struct{}, max(1, runtime.NumCPU())),
 	}
+	clock := func() time.Time { return a.now() }
+	a.ipLimit = newRateLimiter(ipLoginLimit, time.Minute, maxLimiterKeys, clock)
+	a.emailLimit = newRateLimiter(emailLoginLimit, 15*time.Minute, maxLimiterKeys, clock)
+	return a, nil
 }
 
 // authFromEnv membangun authService dari environment:
@@ -85,7 +117,7 @@ func authFromEnv() (*authService, error) {
 			return nil, fmt.Errorf("SESSION_TTL tidak valid: %q", v)
 		}
 	}
-	return newAuthService(managers, ttl, os.Getenv("SESSION_COOKIE_SECURE") != "false"), nil
+	return newAuthService(managers, ttl, os.Getenv("SESSION_COOKIE_SECURE") != "false")
 }
 
 func normalizeEmail(e string) string { return strings.ToLower(strings.TrimSpace(e)) }
@@ -102,7 +134,32 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func tooManyRequests(w http.ResponseWriter, wait time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "terlalu banyak percobaan login"})
+}
+
+// clientIP memakai alamat koneksi langsung; header X-Forwarded-For sengaja
+// tidak dipercaya karena bisa dipalsukan klien.
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
 func (a *authService) login(w http.ResponseWriter, r *http.Request) {
+	if ok, wait := a.ipLimit.allow(clientIP(r)); !ok {
+		tooManyRequests(w, wait)
+		return
+	}
+	// Hanya JSON: form lintas situs (text/plain, urlencoded) tidak boleh bisa
+	// men-set cookie sesi (login CSRF).
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type harus application/json"})
+		return
+	}
 	var body struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
@@ -113,10 +170,25 @@ func (a *authService) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := normalizeEmail(body.Email)
-	if !a.checkPassword(email, body.Password) {
+	// Berlaku untuk semua email (terdaftar atau tidak) agar 429 tidak membocorkan akun.
+	if ok, wait := a.emailLimit.allow(email); !ok {
+		tooManyRequests(w, wait)
+		return
+	}
+	select {
+	case a.hashSem <- struct{}{}:
+	default:
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "server sibuk, coba lagi"})
+		return
+	}
+	ok := a.checkPassword(email, body.Password)
+	<-a.hashSem
+	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "email atau password salah"})
 		return
 	}
+	a.emailLimit.reset(email)
 	token, err := a.createSession(email)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal membuat sesi"})
@@ -162,7 +234,7 @@ func (a *authService) cookie(value string, maxAge int) *http.Cookie {
 func (a *authService) checkPassword(email, password string) bool {
 	stored, ok := a.managers[email]
 	if !ok {
-		_ = pbkdf2SHA256([]byte(password), make([]byte, 16), defaultIter, 32)
+		_ = pbkdf2SHA256([]byte(password), make([]byte, 16), a.dummyIter, 32)
 		return false
 	}
 	return verifyPassword(stored, password)
@@ -177,10 +249,22 @@ func (a *authService) createSession(email string) (string, error) {
 	now := a.now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// Buang sesi kedaluwarsa; bila email sudah di batas, buang sesinya yang
+	// paling lama. Total sesi jadi terbatas (pengelola x maxSessionsPerEmail).
+	count, oldestKey := 0, ""
+	var oldest time.Time
 	for k, s := range a.sessions {
 		if !now.Before(s.expires) {
 			delete(a.sessions, k)
+		} else if s.email == email {
+			count++
+			if oldestKey == "" || s.expires.Before(oldest) {
+				oldestKey, oldest = k, s.expires
+			}
 		}
+	}
+	if count >= maxSessionsPerEmail {
+		delete(a.sessions, oldestKey)
 	}
 	a.sessions[hashToken(token)] = session{email: email, expires: now.Add(a.ttl)}
 	return token, nil
@@ -222,22 +306,35 @@ func hashPassword(password string, iter int) (string, error) {
 		base64.StdEncoding.EncodeToString(salt), base64.StdEncoding.EncodeToString(dk)), nil
 }
 
-func verifyPassword(stored, password string) bool {
+type parsedHash struct {
+	iter       int
+	salt, want []byte
+}
+
+func parseHash(stored string) (parsedHash, bool) {
 	parts := strings.Split(stored, "$")
 	if len(parts) != 4 || parts[0] != "pbkdf2-sha256" {
-		return false
+		return parsedHash{}, false
 	}
 	iter, err := strconv.Atoi(parts[1])
 	if err != nil || iter <= 0 {
-		return false
+		return parsedHash{}, false
 	}
 	salt, err1 := base64.StdEncoding.DecodeString(parts[2])
 	want, err2 := base64.StdEncoding.DecodeString(parts[3])
 	if err1 != nil || err2 != nil || len(want) == 0 {
+		return parsedHash{}, false
+	}
+	return parsedHash{iter, salt, want}, true
+}
+
+func verifyPassword(stored, password string) bool {
+	p, ok := parseHash(stored)
+	if !ok {
 		return false
 	}
-	got := pbkdf2SHA256([]byte(password), salt, iter, len(want))
-	return subtle.ConstantTimeCompare(got, want) == 1
+	got := pbkdf2SHA256([]byte(password), p.salt, p.iter, len(p.want))
+	return subtle.ConstantTimeCompare(got, p.want) == 1
 }
 
 // pbkdf2SHA256 mengimplementasikan PBKDF2 (RFC 8018) dengan HMAC-SHA256;
