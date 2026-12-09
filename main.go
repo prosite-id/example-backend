@@ -7,9 +7,9 @@ import (
 	"os"
 )
 
-func newMux(postsPath string) *http.ServeMux {
+func newMux(postsPath string, tokens map[string]string) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /posts", listPostsHandler(postsPath))
+	mux.HandleFunc("GET /posts", listPostsHandler(postsPath, tokens))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
@@ -27,5 +27,5 @@ func main() {
 		postsPath = "data/posts.json"
 	}
 	log.Printf("listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, newMux(postsPath)))
+	log.Fatal(http.ListenAndServe(":"+port, newMux(postsPath, parseTokens(os.Getenv("POSTS_TOKENS")))))
 }
