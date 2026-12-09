@@ -532,15 +532,15 @@ func TestRateLimiter(t *testing.T) {
 func TestRateLimiterNeverEvictsBlockedKeys(t *testing.T) {
 	now := time.Now()
 	l := newRateLimiter(2, time.Hour, 3, func() time.Time { return now })
-	l.allow("target")
-	l.allow("target") // mencapai batas
-	if ok, _ := l.allow("target"); ok {
+	l.allowProtected("target")
+	l.allowProtected("target") // mencapai batas
+	if ok, _ := l.allowProtected("target"); ok {
 		t.Fatal("target harus terblokir")
 	}
-	// Banjir key baru tidak boleh menyingkirkan target.
+	// Banjir key baru (tak terlindungi) tidak boleh menyingkirkan target.
 	for i := 0; i < 50; i++ {
 		l.allow(fmt.Sprintf("spam%d", i))
-		if ok, _ := l.allow("target"); ok {
+		if ok, _ := l.allowProtected("target"); ok {
 			t.Fatalf("target ter-reset setelah %d key sampah", i+1)
 		}
 	}
@@ -549,19 +549,165 @@ func TestRateLimiterNeverEvictsBlockedKeys(t *testing.T) {
 	}
 }
 
-func TestRateLimiterRejectsNewKeysWhenAllBlocked(t *testing.T) {
+func TestRateLimiterRejectsNewKeysWhenAllProtectedAndBlocked(t *testing.T) {
 	now := time.Now()
 	l := newRateLimiter(1, time.Hour, 2, func() time.Time { return now })
-	l.allow("a")
-	l.allow("b") // keduanya sudah di batas
+	l.allowProtected("a")
+	l.allowProtected("b") // keduanya terlindungi dan sudah di batas
 	if ok, _ := l.allow("c"); ok {
-		t.Error("key baru harus ditolak saat semua entri terblokir")
+		t.Error("key baru harus ditolak saat semua entri terlindungi dan terblokir")
 	}
 	if _, ok := l.hits["a"]; !ok {
-		t.Error("entri terblokir tidak boleh dibuang")
+		t.Error("entri terlindungi yang terblokir tidak boleh dibuang")
 	}
 	now = now.Add(2 * time.Hour)
 	if ok, _ := l.allow("c"); !ok {
 		t.Error("setelah jendela berakhir key baru harus diterima")
+	}
+}
+
+func TestRateLimiterUnprotectedBlockedKeysAreEvictable(t *testing.T) {
+	now := time.Now()
+	l := newRateLimiter(1, time.Hour, 3, func() time.Time { return now })
+	for i := 0; i < 3; i++ {
+		l.allow(fmt.Sprintf("k%d", i)) // semua di batas
+		now = now.Add(time.Second)
+	}
+	// Penuh oleh key terblokir yang tak terlindungi: key baru tetap diterima
+	// (yang tertua dibuang), limiter tidak mengunci pendatang baru.
+	if ok, _ := l.allow("baru"); !ok {
+		t.Fatal("key baru ditolak padahal entri lama boleh dibuang")
+	}
+	if _, ok := l.hits["k0"]; ok {
+		t.Error("entri tertua seharusnya dibuang")
+	}
+	if len(l.hits) != 3 {
+		t.Errorf("key = %d, want 3", len(l.hits))
+	}
+}
+
+func TestRateLimiterEvictionPrefersUnprotected(t *testing.T) {
+	now := time.Now()
+	l := newRateLimiter(5, time.Hour, 2, func() time.Time { return now })
+	l.allowProtected("admin")
+	l.allow("x")
+	l.allow("y") // harus membuang x, bukan admin
+	if _, ok := l.hits["admin"]; !ok {
+		t.Error("key terlindungi dibuang lebih dulu")
+	}
+	if _, ok := l.hits["x"]; ok {
+		t.Error("key tak terlindungi seharusnya dibuang")
+	}
+}
+
+func TestRateLimiterUndo(t *testing.T) {
+	now := time.Now()
+	l := newRateLimiter(2, time.Hour, 10, func() time.Time { return now })
+	l.allow("k")
+	l.allow("k")
+	l.undo("k")
+	if ok, _ := l.allow("k"); !ok {
+		t.Error("setelah undo harus ada jatah satu percobaan")
+	}
+	l.undo("k")
+	l.undo("k")
+	if _, ok := l.hits["k"]; ok {
+		t.Error("entri berhitungan 0 harus dihapus")
+	}
+	l.undo("tidak-ada") // tidak boleh panik
+}
+
+func TestCheapRequestsDoNotFillIPLimiter(t *testing.T) {
+	a, h := newTestServer(t)
+	for i := 0; i < 50; i++ {
+		remote := fmt.Sprintf("[2001:db8:%x::1]:1", i)
+		doReq(h, "POST", "/auth/login", `{"email":"a@example.com","password":"x"}`, "text/plain", remote, nil) // 415
+		doReq(h, "POST", "/auth/login", `{`, "application/json", remote, nil)                                  // 400
+		doReq(h, "POST", "/auth/login", `{"email":"","password":""}`, "application/json", remote, nil)         // 400
+	}
+	if n := len(a.ipLimit.hits); n != 0 {
+		t.Errorf("permintaan 415/400 mengisi ipLimit: %d key", n)
+	}
+}
+
+func TestFullIPLimiterDoesNotLockOutNewIPs(t *testing.T) {
+	a, h := newTestServer(t)
+	a.ipLimit = newRateLimiter(1, time.Minute, 3, a.now)
+	post := func(remote string) int {
+		return doReq(h, "POST", "/auth/login", `{"email":"admin@example.com","password":"x"}`, "application/json", remote, nil).Code
+	}
+	// Penuhi limiter dengan IP yang semuanya sudah di batas.
+	for i := 1; i <= 3; i++ {
+		if c := post(fmt.Sprintf("198.51.100.%d:1", i)); c != http.StatusUnauthorized {
+			t.Fatalf("IP %d: %d", i, c)
+		}
+	}
+	// IP sah yang belum tercatat tetap dilayani.
+	if c := post("203.0.113.50:1"); c != http.StatusUnauthorized {
+		t.Errorf("IP baru saat limiter penuh: %d, want 401", c)
+	}
+	if len(a.ipLimit.hits) > 3 {
+		t.Errorf("key = %d, melebihi batas", len(a.ipLimit.hits))
+	}
+}
+
+func TestUnknownEmailFloodDoesNotLockRegisteredManager(t *testing.T) {
+	a, h := newTestServer(t)
+	a.ipLimit = newRateLimiter(1000, time.Minute, 100, a.now)
+	a.emailIPLimit = newRateLimiter(emailIPLoginLimit, 15*time.Minute, 4, a.now)
+	a.emailLimit = newRateLimiter(emailLoginLimit, 15*time.Minute, 4, a.now)
+	post := func(email, remote, pw string) int {
+		return doReq(h, "POST", "/auth/login", `{"email":"`+email+`","password":"`+pw+`"}`, "application/json", remote, nil).Code
+	}
+	// Banjir email karangan, masing-masing sampai terblokir, dari banyak IP.
+	for i := 0; i < 30; i++ {
+		for j := 0; j < emailIPLoginLimit; j++ {
+			post(fmt.Sprintf("palsu%d@example.com", i), fmt.Sprintf("198.51.100.%d:1", i+1), "x")
+		}
+	}
+	// Pengelola sah dari IP baru tetap bisa masuk.
+	if c := post("admin@example.com", "203.0.113.9:1", "rahasia"); c != http.StatusOK {
+		t.Fatalf("pengelola sah terkunci oleh banjir email palsu: %d", c)
+	}
+}
+
+func TestFloodDoesNotResetRegisteredManagerBlock(t *testing.T) {
+	a, h := newTestServer(t)
+	a.ipLimit = newRateLimiter(1000, time.Minute, 100, a.now)
+	a.emailIPLimit = newRateLimiter(emailIPLoginLimit, 15*time.Minute, 4, a.now)
+	a.emailLimit = newRateLimiter(emailLoginLimit, 15*time.Minute, 4, a.now)
+	post := func(email, remote, pw string) int {
+		return doReq(h, "POST", "/auth/login", `{"email":"`+email+`","password":"`+pw+`"}`, "application/json", remote, nil).Code
+	}
+	for i := 0; i < emailIPLoginLimit; i++ {
+		post("admin@example.com", "203.0.113.9:1", "salah")
+	}
+	if c := post("admin@example.com", "203.0.113.9:1", "rahasia"); c != http.StatusTooManyRequests {
+		t.Fatalf("harus terblokir: %d", c)
+	}
+	for i := 0; i < 200; i++ {
+		post(fmt.Sprintf("palsu%d@example.com", i), fmt.Sprintf("198.51.100.%d:1", i%250+1), "x")
+	}
+	if c := post("admin@example.com", "203.0.113.9:1", "rahasia"); c != http.StatusTooManyRequests {
+		t.Errorf("blokir email target ter-reset oleh banjir key: %d", c)
+	}
+}
+
+func TestGlobalEmailDenyDoesNotConsumePairQuota(t *testing.T) {
+	a, h := newTestServer(t)
+	a.emailLimit = newRateLimiter(2, 15*time.Minute, 100, a.now)
+	for i := 0; i < 2; i++ {
+		if rec := login(h, "admin@example.com", "salah"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("percobaan %d: %d", i, rec.Code)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if rec := login(h, "admin@example.com", "salah"); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("harus ditolak batas email: %d", rec.Code)
+		}
+	}
+	w := a.emailIPLimit.hits["admin@example.com\x00192.0.2.1"]
+	if w == nil || w.count != 2 {
+		t.Errorf("penolakan murah menambah hitungan pasangan: %+v", w)
 	}
 }

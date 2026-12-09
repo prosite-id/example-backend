@@ -15,8 +15,19 @@ Maksimum 5 sesi aktif per email (yang tertua dibuang).
 
 IP klien diambil dari alamat koneksi langsung; IPv6 dihitung per blok /64. Di balik reverse proxy,
 set `TRUSTED_PROXIES` (CIDR/IP proxy) agar IP klien dibaca dari `X-Forwarded-For`; tanpa itu semua
-klien terlihat satu IP. Pembatas hanya di memori: key yang sudah mencapai batas tidak pernah
-dibuang, dan bila penuh oleh key terblokir, key baru ditolak sampai jendela berakhir.
+klien terlihat satu IP.
+
+Pembatas hanya di memori dan jumlah key-nya dibatasi (10.000 per pembatas). Hitungan IP baru
+dicatat setelah body valid dan slot verifikasi didapat, jadi permintaan murah (415/400/503) tidak
+mengisi pembatas. Saat penuh, pembatas tidak pernah mengunci key baru: key tak terlindungi (IP,
+email yang tidak terdaftar) dibuang dari yang paling tidak penting; hanya key email pengelola
+terdaftar yang sedang terblokir yang tidak dibuang (jumlahnya terbatas, tidak bisa dibuat
+sembarangan oleh penyerang). Konsekuensinya, penyerang yang membanjiri banyak IP bisa
+menyingkirkan hitungan IP-nya sendiri; batas email dan batas verifikasi bersamaan tetap berlaku.
+
+Keterbatasan: slot verifikasi (`503` bila penuh) bisa dijenuhkan oleh penyerang dari banyak blok IP
+karena batas 30/menit berlaku per IP, bukan agregat. Ini kompromi untuk melindungi CPU; mitigasi
+agregat (rate limit/WAF) sebaiknya dipasang di proxy.
 
 Akun dibaca dari `MANAGERS_FILE` (lihat `.env.example`). Buat hash password dengan
 `go run . hash-password < berkas-berisi-password`. Semua `password_hash` harus valid dan memakai

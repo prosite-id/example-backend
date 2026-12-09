@@ -223,11 +223,6 @@ func (a *authService) clientIP(r *http.Request) string {
 }
 
 func (a *authService) login(w http.ResponseWriter, r *http.Request) {
-	ip := a.clientIP(r)
-	if ok, wait := a.ipLimit.allow(ip); !ok {
-		tooManyRequests(w, wait)
-		return
-	}
 	// Hanya JSON: form lintas situs (text/plain, urlencoded) tidak boleh bisa
 	// men-set cookie sesi (login CSRF).
 	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
@@ -244,8 +239,9 @@ func (a *authService) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := normalizeEmail(body.Email)
-	// Slot verifikasi diambil lebih dulu: permintaan yang dijawab 503 tidak
-	// boleh mengisi limiter email.
+	// Slot verifikasi diambil sebelum semua limiter: permintaan murah (415, 400,
+	// 503) tidak boleh mengisi limiter, sebab limiter yang penuh oleh key sampah
+	// adalah celah penolakan layanan bagi pengguna sah.
 	select {
 	case a.hashSem <- struct{}{}:
 	default:
@@ -254,15 +250,30 @@ func (a *authService) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { <-a.hashSem }()
-	// Berlaku untuk semua email (terdaftar atau tidak) agar 429 tidak membocorkan
-	// akun. Batas per email+IP lebih ketat; batas per email (semua IP) lebih
-	// longgar supaya penyerang dari satu IP tidak mudah mengunci akun pengelola.
-	pairKey := email + "\x00" + ip
-	if ok, wait := a.emailIPLimit.allow(pairKey); !ok {
+	ip := a.clientIP(r)
+	if ok, wait := a.ipLimit.allow(ip); !ok {
 		tooManyRequests(w, wait)
 		return
 	}
-	if ok, wait := a.emailLimit.allow(email); !ok {
+	// Batas email berlaku untuk semua email (terdaftar atau tidak) agar 429 tidak
+	// membocorkan akun. Batas per email+IP lebih ketat; batas per email (semua IP)
+	// lebih longgar supaya penyerang dari satu IP tidak mudah mengunci akun
+	// pengelola. Hanya key email terdaftar yang dilindungi dari pembuangan saat
+	// limiter penuh; key email karangan penyerang boleh dibuang.
+	_, registered := a.managers[email]
+	allow := func(l *rateLimiter, key string) (bool, time.Duration) {
+		if registered {
+			return l.allowProtected(key)
+		}
+		return l.allow(key)
+	}
+	pairKey := email + "\x00" + ip
+	if ok, wait := allow(a.emailIPLimit, pairKey); !ok {
+		tooManyRequests(w, wait)
+		return
+	}
+	if ok, wait := allow(a.emailLimit, email); !ok {
+		a.emailIPLimit.undo(pairKey) // ditolak murah: jangan habiskan jatah pasangan
 		tooManyRequests(w, wait)
 		return
 	}
