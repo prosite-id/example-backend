@@ -1,0 +1,5 @@
+.git
+.prosite
+.env
+data
+*_test.go
